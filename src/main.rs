@@ -37,8 +37,9 @@ enum Cmd {
     Discover(DiscoverArgs),
     /// Sync vendor + classmap after a git op (post-checkout / post-merge /
     /// post-rewrite). Equivalent to `install --no-scripts` with a styled
-    /// preamble line; always exits 0 so a failed sync never blocks the git
-    /// op. Bails silently when there's no composer.json at cwd.
+    /// preamble line, so native Laravel package discovery still refreshes
+    /// bootstrap/cache/packages.php. Always exits 0 so a failed sync never
+    /// blocks the git op. Bails silently when there's no composer.json at cwd.
     #[command(name = "git-hook")]
     GitHook(GitHookArgs),
     /// Install post-checkout / post-merge / post-rewrite hooks into this
@@ -81,6 +82,9 @@ struct InstallArgs {
     #[arg(long)]
     no_dev: bool,
     /// Skip running composer scripts (pre/post-install-cmd, post-autoload-dump).
+    /// Native Laravel `package:discover` still runs when post-autoload-dump
+    /// lists it, so bootstrap/cache/packages.php keeps matching vendor/
+    /// (pass --no-discover to skip that too).
     #[arg(long)]
     no_scripts: bool,
     /// Print operations without changing vendor/.
@@ -280,7 +284,8 @@ fn dispatch(cli: Cli) -> Result<i32> {
 
 /// Drive `composr install --no-scripts` for a git hook: print the styled
 /// preamble line so the user knows the lag is intentional, then run install
-/// and let its own one-line summary finish the output. Always returns 0 so
+/// and let its own one-line summary finish the output. Native package
+/// discovery still runs, so Laravel's provider manifest follows the switch. Always returns 0 so
 /// a failed sync never blocks the git op (matches the old shell helper's
 /// `|| true` behavior).
 fn run_git_hook(root: &std::path::Path, label: &str) -> i32 {

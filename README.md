@@ -197,8 +197,11 @@ their composer-side hooks run depends on the plugin:
 
 `composr install`:
 - `--no-dev` — match `composer install --no-dev`
-- `--no-scripts` — skip every script lifecycle event
+- `--no-scripts` — skip every script lifecycle event. Native
+  `package:discover` still runs if `post-autoload-dump` lists it, so
+  `bootstrap/cache/packages.php` keeps matching `vendor/`
 - `--no-discover` — opt out of the `package:discover` interception
+  (with `--no-scripts`, discover doesn't run at all)
 - `--no-composer` — never shell out, even for class-method handlers
   (those will be skipped with a warning)
 - `--strict-plugins` — abort if any `composer-plugin` is in the lock
@@ -261,7 +264,14 @@ for pkg in &cfg.packages {
 
 `composr git-hook <label>` runs `install --no-scripts` with a styled
 preamble line, suitable for `post-checkout` / `post-merge` /
-`post-rewrite`. It bails silently if there's no `composer.json` at cwd
+`post-rewrite`. No lifecycle scripts fire, but if the root
+`composer.json`'s `post-autoload-dump` has an `artisan package:discover`
+entry, composr still runs its native discover so Laravel's
+`bootstrap/cache/packages.php` matches the new `vendor/`. When that
+manifest changes it also deletes `bootstrap/cache/services.php`, as
+Laravel's `clearCompiled` does; Laravel rebuilds it on the next boot.
+Without this, a branch that drops a package leaves its service provider
+in the manifest and the app fails to boot with "Class ... not found". It bails silently if there's no `composer.json` at cwd
 and always exits 0, so a sync that fails for any reason can't block the
 git op. The only thing you need on `$PATH` is `composr` itself.
 
@@ -306,9 +316,9 @@ composr git-hook post-rewrite
 Branch switches, pulls, and rebases will reconcile vendor + classmap
 automatically. `composr install` is idempotent and ~700ms warm-cache
 when there's nothing to do, so it's cheap to run on every git op.
-`--no-scripts` is the conservative default — drop it from the
-subcommand once you've audited that your project's `post-install-cmd`
-is safe to fire on every branch switch.
+`--no-scripts` is the conservative default: it keeps project scripts
+like migrations from firing on every branch switch, while native
+`package:discover` keeps Laravel's provider cache current.
 
 `$COMPOSR` overrides the binary path (defaults to `composr` on PATH).
 `$NO_COLOR` is honored.
