@@ -606,6 +606,13 @@ pub fn run(opts: InstallOptions) -> Result<InstallReport> {
             opts.no_discover,
             &unknown_plugin_refs,
         )?;
+    } else if !opts.no_discover {
+        // `--no-scripts` (what `composr git-hook` uses) skips every lifecycle
+        // script, but Laravel's provider cache still has to track vendor/:
+        // a stale `bootstrap/cache/packages.php` naming a removed package's
+        // provider breaks every app boot. Discover is a pure function of
+        // installed.json + composer.json, so it's safe to run on its own.
+        run_discover_only(&scripts_section, &root)?;
     }
     if timing {
         eprintln!("STAGE scripts: {}ms", t_scripts.elapsed().as_millis());
@@ -786,27 +793,11 @@ fn execute_post_autoload_plan(
         match step {
             PostAutoloadStep::SkipKnownClassMethod(name) => {
                 tracing::info!(
-                    "post-autoload-dump: skipping {name} natively (clearCompiled is redundant — discover regenerates packages.php)"
+                    "post-autoload-dump: skipping {name} natively (discover regenerates packages.php and drops a stale services.php)"
                 );
             }
             PostAutoloadStep::Discover { base_path } => {
-                let report = crate::discover::discover(crate::discover::DiscoverOptions {
-                    root: base_path.clone(),
-                    vendor_dir: Some(vendor_dir.clone()),
-                    manifest_path: None,
-                })
-                .with_context(|| {
-                    format!(
-                        "running native package:discover for base path {}",
-                        base_path.display()
-                    )
-                })?;
-                tracing::info!(
-                    "native package:discover wrote {} packages to {} ({}ms)",
-                    report.packages_in_manifest,
-                    report.manifest_path.display(),
-                    report.elapsed_ms
-                );
+                run_native_discover(&base_path, &vendor_dir)?;
             }
             PostAutoloadStep::Runner(raw) => {
                 runner
@@ -814,6 +805,59 @@ fn execute_post_autoload_plan(
                     .with_context(|| format!("script `{raw}` (event post-autoload-dump)"))?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Run native package:discover for every `package:discover` entry in the
+/// root `post-autoload-dump` scripts, and nothing else. Used when scripts are
+/// off (`--no-scripts`, `composr git-hook`) so Laravel's provider manifest
+/// still matches vendor/.
+fn run_discover_only(scripts_section: &Value, root: &Path) -> Result<()> {
+    let entries: Vec<&str> = match scripts_section.get(Lifecycle::PostAutoloadDump.key()) {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        _ => return Ok(()),
+    };
+    let vendor_dir = root.join("vendor");
+    for entry in entries {
+        if let Some(base_path) = parse_package_discover(entry.trim(), root) {
+            run_native_discover(&base_path, &vendor_dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Regenerate `<base>/bootstrap/cache/packages.php` natively. When its
+/// contents change, also drop `bootstrap/cache/services.php`, the compiled
+/// provider list Laravel builds from it, as `ComposerScripts::clearCompiled`
+/// would. Laravel rebuilds it on the next boot.
+fn run_native_discover(base_path: &Path, vendor_dir: &Path) -> Result<()> {
+    let cache_dir = base_path.join("bootstrap").join("cache");
+    let before = std::fs::read(cache_dir.join("packages.php")).ok();
+    let report = crate::discover::discover(crate::discover::DiscoverOptions {
+        root: base_path.to_path_buf(),
+        vendor_dir: Some(vendor_dir.to_path_buf()),
+        manifest_path: None,
+    })
+    .with_context(|| {
+        format!(
+            "running native package:discover for base path {}",
+            base_path.display()
+        )
+    })?;
+    tracing::info!(
+        "native package:discover wrote {} packages to {} ({}ms)",
+        report.packages_in_manifest,
+        report.manifest_path.display(),
+        report.elapsed_ms
+    );
+    let changed = std::fs::read(&report.manifest_path).ok() != before;
+    let services = cache_dir.join("services.php");
+    if changed && services.is_file() {
+        std::fs::remove_file(&services)
+            .with_context(|| format!("removing stale {}", services.display()))?;
+        tracing::info!("removed stale {}", services.display());
     }
     Ok(())
 }

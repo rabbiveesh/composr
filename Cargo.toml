@@ -84,6 +84,10 @@ required-features = ["cli"]
 name = "install_removal"
 required-features = ["cli"]
 
+[[test]]
+name = "no_scripts_discover"
+required-features = ["cli"]
+
 [dev-dependencies]
 pretty_assertions = "1"
 
