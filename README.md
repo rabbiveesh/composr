@@ -70,7 +70,7 @@ critical path after the first run.
 
 ```
 composr install            # lock-driven install: download → extract → autoload bootstrap → scripts
-composr dump-autoload      # rewrite vendor/composer/autoload_classmap.php (and patch autoload_static.php)
+composr dump-autoload      # rewrite the autoloader for the current vendor/ (same autoload step as install)
 composr discover           # rewrite bootstrap/cache/packages.php (Laravel's package:discover)
 composr install-hooks      # write post-checkout/-merge/-rewrite git hooks (see "Git hooks")
 composr                    # alias for `dump-autoload` (back-compat with the original tool name)
@@ -93,11 +93,17 @@ debugging or for users who only want one piece.
    `dist.type == "path"` packages get symlinked from sibling repos.
 6. Writes `vendor/composer/installed.json`, `installed.php`, and
    `InstalledVersions.php` (the latter bundled MIT from composer/composer).
-7. Generates the autoload bootstrap natively when missing
-   (`autoload.php`, `ClassLoader.php`, `autoload_real.php`,
+7. Writes the autoloader (`dump-autoload` runs this same step). The full
+   bootstrap (`autoload.php`, `ClassLoader.php`, `autoload_real.php`,
    `autoload_static.php`, the four data files, `platform_check.php`,
-   `LICENSE`). When the bootstrap is already in place, takes the fast
-   path and just patches the classmap.
+   `LICENSE`) is regenerated natively when it's missing or when the
+   merged PSR-4 / PSR-0 / `files` config differs from the one it was
+   built from — packages added or removed, a branch switch editing the
+   root's `autoload`, a path package's `composer.json` changing. The
+   config fingerprint is kept in
+   `vendor/composer/.composr-autoload-fingerprint`; a bootstrap composer
+   wrote has none, so the first composr run regenerates it once.
+   Otherwise it takes the fast path and just patches the classmap.
 8. Runs script lifecycle events (`pre-install-cmd`, `post-autoload-dump`,
    `post-install-cmd`) — see "Hybrid mode" for how class-method handlers
    are dispatched.
@@ -343,9 +349,11 @@ it. (It's in the git repo only — not shipped in the published crate.)
   story — pest-plugin and tbachert/spi are natively replicated; a small
   allowlist is treated as inert; everything else gets delegated to
   `composer run-script` per event.
-- **Platform-check stub.** `vendor/composer/platform_check.php` is
-  emitted as a no-op. A correct implementation would emit php-version
-  + ext-* checks from the lock's platform reqs.
+- **Platform-check stub.** When `vendor/composer/platform_check.php`
+  doesn't exist, it's emitted as a no-op; an existing one (e.g.
+  composer's) is kept as-is, even when its checks are out of date. A
+  correct implementation would emit php-version + ext-* checks from the
+  lock's platform reqs.
 - **`route:cache`, `view:cache`, `optimize`** etc. — Laravel's other
   cacheable artisan commands aren't intercepted yet. Same shape as
   `package:discover`; doable in a follow-up.

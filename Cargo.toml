@@ -81,7 +81,15 @@ name = "spi_real_world"
 required-features = ["cli"]
 
 [[test]]
+name = "install_removal"
+required-features = ["cli"]
+
+[[test]]
 name = "no_scripts_discover"
+required-features = ["cli"]
+
+[[test]]
+name = "dump_autoload"
 required-features = ["cli"]
 
 [dev-dependencies]

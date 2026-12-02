@@ -19,13 +19,12 @@
 
 use crate::auth::AuthConfig;
 use crate::binsetup;
-use crate::bootstrap::{write_bootstrap, BootstrapInput};
-use crate::composer_shim::{bootstrap_complete, entries_need_composer, Composer};
+use crate::composer_shim::{entries_need_composer, Composer};
 use crate::composr_config::ComposrConfig;
 use crate::diff::{compute_ops, Op};
 use crate::dist_cache::DistCache;
 use crate::download::{DownloadOutcome, Downloader};
-use crate::dump::{build_classmap, DumpOptions};
+use crate::dump::{build_classmap, write_autoload, AutoloadContext, DumpOptions};
 use crate::extract::{extract_zip_to_install_path, install_path_package, spawn_trash_cleanup};
 use crate::installed::{
     build_installed_json, render_installed_php, write_installed_json,
@@ -460,19 +459,11 @@ pub fn run(opts: InstallOptions) -> Result<InstallReport> {
     }
 
     let t_bootstrap = Instant::now();
-    // Autoload generation. Two paths:
-    //   - Bootstrap-needed (cold start — autoload.php / ClassLoader.php /
-    //     etc. don't exist): generate the full bootstrap natively. We do
-    //     the same expensive classmap walk as dump-autoload, but emit
-    //     ALL the autoload_*.php files instead of just patching one.
-    //   - Otherwise: take the fast path — patch the existing
-    //     autoload_static.php and rewrite autoload_classmap.php.
-    //
-    // For pre-autoload-dump plugins we replicate natively (currently
-    // tbachert/spi): build the classmap, run the plugin's codegen against
-    // it, then write the autoload outputs with the generated class spliced
-    // in. Both paths share the same shape so the SPI splice happens once.
-    let needs_bootstrap = !bootstrap_complete(&vendor_dir);
+    // Autoload generation, shared with dump-autoload: regenerates every
+    // autoload file when the bootstrap is missing or the PSR-4 / PSR-0 /
+    // `files` config changed (packages added/removed, root `autoload`
+    // edited by a branch switch, ...), otherwise patches only the
+    // classmap. Also replicates tbachert/spi's pre-autoload-dump codegen.
     let dump_opts = DumpOptions {
         root: root.clone(),
         cache_path: None,
@@ -483,56 +474,17 @@ pub fn run(opts: InstallOptions) -> Result<InstallReport> {
     };
     let (cfg, mut classmap, autoload_stats) =
         build_classmap(&dump_opts).context("computing classmap for autoload")?;
-
-    // pre-autoload-dump native replication for tbachert/spi.
-    if crate::spi::is_present(&lock, opts.dev) && crate::spi::is_allowed(&root_json) {
-        let unsupported = crate::spi::packages_with_autoload_files_spi(&lock, opts.dev);
-        if !unsupported.is_empty() {
-            tracing::warn!(
-                "skipping native SPI replication: packages use `extra.spi-config.autoload-files` \
-                 (require PHP at install time): {}",
-                unsupported.join(", ")
-            );
-        } else {
-            let mappings = crate::spi::collect(&lock, opts.dev, &root_json);
-            let body = crate::spi::render(&mappings, &lock, opts.dev, &classmap);
-            let path = crate::spi::write(&vendor_dir, &body)
-                .context("writing vendor/composer/GeneratedServiceProviderData.php")?;
-            let (key, value) = crate::spi::classmap_entry(&vendor_dir);
-            classmap.insert(key, value);
-            tracing::info!(
-                "wrote {} ({} services)",
-                path.display(),
-                mappings.services.len()
-            );
-        }
-    }
-
-    let autoload_mode = if needs_bootstrap {
-        tracing::info!("autoload bootstrap missing — generating natively");
-        let suffix = lock
-            .content_hash
-            .clone()
-            .unwrap_or_else(|| crate::install::md5_hex_export(b"composr-fallback"));
-        write_bootstrap(&BootstrapInput {
-            root: &cfg.root,
-            vendor_dir: &cfg.vendor_dir,
-            packages: &cfg.packages,
-            classmap: &classmap,
-            suffix: &suffix,
-        })
-        .context("writing autoload bootstrap")?;
-        "bootstrap"
-    } else {
-        crate::dump::write_outputs(
-            &cfg.root,
-            &cfg.vendor_dir,
-            &cfg.vendor_dir.join("composer"),
-            &classmap,
-        )
-        .context("writing autoload files (incremental)")?;
-        "incremental"
-    };
+    let autoload_mode = write_autoload(
+        &cfg,
+        &mut classmap,
+        &AutoloadContext {
+            root_json: &root_json,
+            lock: Some(&lock),
+            with_dev: opts.dev,
+            output_dir: None,
+        },
+    )?
+    .as_str();
 
     // One-line styled summary (`autoload (mode)  blazing  ·  Xms  ·  …`).
     // Word picks (blazing/refreshed/rebuilt/bumpy) are computed from the
