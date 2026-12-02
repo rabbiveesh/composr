@@ -80,6 +80,10 @@ url = { version = "2", optional = true }
 name = "spi_real_world"
 required-features = ["cli"]
 
+[[test]]
+name = "install_removal"
+required-features = ["cli"]
+
 [dev-dependencies]
 pretty_assertions = "1"
 

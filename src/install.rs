@@ -461,18 +461,25 @@ pub fn run(opts: InstallOptions) -> Result<InstallReport> {
 
     let t_bootstrap = Instant::now();
     // Autoload generation. Two paths:
-    //   - Bootstrap-needed (cold start — autoload.php / ClassLoader.php /
-    //     etc. don't exist): generate the full bootstrap natively. We do
-    //     the same expensive classmap walk as dump-autoload, but emit
-    //     ALL the autoload_*.php files instead of just patching one.
-    //   - Otherwise: take the fast path — patch the existing
+    //   - Full regeneration: when the bootstrap is missing (cold start —
+    //     autoload.php / ClassLoader.php / etc. don't exist), OR when this
+    //     run installed or removed packages. We do the same classmap walk
+    //     as dump-autoload, but emit ALL the autoload_*.php files.
+    //     A changed package set must rewrite everything: the patch path
+    //     below only touches the classmap, so `files` and PSR-4/PSR-0
+    //     entries for removed packages would survive in
+    //     autoload_static.php and fatal `vendor/autoload.php` on a
+    //     `require` of a deleted file (and newly installed packages'
+    //     `files` would never be loaded).
+    //   - Otherwise (no ops): take the fast path — patch the existing
     //     autoload_static.php and rewrite autoload_classmap.php.
     //
     // For pre-autoload-dump plugins we replicate natively (currently
     // tbachert/spi): build the classmap, run the plugin's codegen against
     // it, then write the autoload outputs with the generated class spliced
     // in. Both paths share the same shape so the SPI splice happens once.
-    let needs_bootstrap = !bootstrap_complete(&vendor_dir);
+    let package_set_changed = !installs.is_empty() || !removes.is_empty();
+    let needs_bootstrap = package_set_changed || !bootstrap_complete(&vendor_dir);
     let dump_opts = DumpOptions {
         root: root.clone(),
         cache_path: None,
@@ -509,7 +516,11 @@ pub fn run(opts: InstallOptions) -> Result<InstallReport> {
     }
 
     let autoload_mode = if needs_bootstrap {
-        tracing::info!("autoload bootstrap missing — generating natively");
+        if package_set_changed {
+            tracing::info!("package set changed — regenerating autoload bootstrap");
+        } else {
+            tracing::info!("autoload bootstrap missing — generating natively");
+        }
         let suffix = lock
             .content_hash
             .clone()
