@@ -199,8 +199,13 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 output_dir: None,
             })?;
             eprintln!(
-                "dump-autoload: {} classes ({} walked, {} hits, {} misses, {}ms)",
-                stats.classes, stats.walked, stats.hits, stats.misses, stats.elapsed_ms
+                "dump-autoload ({}): {} classes ({} walked, {} hits, {} misses, {}ms)",
+                mode_label(&stats),
+                stats.classes,
+                stats.walked,
+                stats.hits,
+                stats.misses,
+                stats.elapsed_ms
             );
             Ok(if stats.errors > 0 { 2 } else { 0 })
         }
@@ -222,11 +227,13 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     "errors": stats.errors,
                     "classes": stats.classes,
                     "elapsed_ms": stats.elapsed_ms,
+                    "mode": mode_label(&stats),
                 });
                 eprintln!("{blob}");
             } else {
                 eprintln!(
-                    "dump-autoload: {} classes ({}ms total)",
+                    "dump-autoload ({}): {} classes ({}ms total)",
+                    mode_label(&stats),
                     stats.classes,
                     started.elapsed().as_millis()
                 );
@@ -280,6 +287,10 @@ fn dispatch(cli: Cli) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+fn mode_label(stats: &composr::dump::DumpStats) -> &'static str {
+    stats.mode.map_or("dry run", |m| m.as_str())
 }
 
 /// Drive `composr install --no-scripts` for a git hook: print the styled

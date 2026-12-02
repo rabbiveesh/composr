@@ -88,6 +88,10 @@ required-features = ["cli"]
 name = "no_scripts_discover"
 required-features = ["cli"]
 
+[[test]]
+name = "dump_autoload"
+required-features = ["cli"]
+
 [dev-dependencies]
 pretty_assertions = "1"
 

@@ -763,9 +763,13 @@ fn classmap_contains(classmap: &crate::emit::ClassMap, fqcn: &str) -> bool {
     classmap.contains_key(key)
 }
 
-/// Atomically write `body` to `vendor/composer/GeneratedServiceProviderData.php`.
-pub fn write(vendor_dir: &Path, body: &str) -> Result<PathBuf> {
-    let path = vendor_dir.join(FILE_REL_PATH);
+/// Atomically write `body` to `<composer_dir>/GeneratedServiceProviderData.php`
+/// (`composer_dir` is normally `vendor/composer`).
+pub fn write(composer_dir: &Path, body: &str) -> Result<PathBuf> {
+    let file_name = Path::new(FILE_REL_PATH)
+        .file_name()
+        .expect("FILE_REL_PATH has a file name");
+    let path = composer_dir.join(file_name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }

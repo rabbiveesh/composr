@@ -2,17 +2,21 @@
 //! lifted into a library function so `install` can call it after extracting
 //! packages.
 
+use crate::bootstrap::{autoload_fingerprint, fingerprint_matches, write_bootstrap, BootstrapInput};
 use crate::cache::{hash_composer_lock, Cache, CacheEntry};
+use crate::composer_shim::bootstrap_complete;
 use crate::classmap_cache::{ClassmapCache, PackageClassmap};
 use crate::config::{PackageAutoload, ResolvedConfig};
 use crate::emit::{
     render_classmap_php, render_static_classmap_body, replace_static_classmap, ClassMap,
 };
 use crate::filter::admit;
+use crate::lock::Lock;
 use crate::parse::{Declaration, PhpParser};
 use crate::walk::{collect_files, PhpFile};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -42,6 +46,9 @@ pub struct DumpStats {
     /// Number of vendor packages we walked and parsed because their
     /// per-package cache file was absent (and then wrote afterward).
     pub package_cache_misses: usize,
+    /// How the autoloader was written; `None` when nothing was written
+    /// (dry run, or callers that only build the classmap).
+    pub mode: Option<AutoloadMode>,
 }
 
 /// Compute the classmap without writing anything. Returned alongside the
@@ -293,6 +300,7 @@ pub fn build_classmap(opts: &DumpOptions) -> Result<(ResolvedConfig, ClassMap, D
         elapsed_ms: started.elapsed().as_millis(),
         package_cache_hits: pkg_hits.load(Ordering::Relaxed),
         package_cache_misses: pkg_misses.load(Ordering::Relaxed),
+        mode: None,
     };
     Ok((cfg, map, stats))
 }
@@ -315,21 +323,160 @@ fn merge_cached_into_map(
     }
 }
 
-/// Standalone dump-autoload — patches the existing autoload_static.php and
-/// rewrites autoload_classmap.php. Used for incremental updates where the
-/// bootstrap files already exist (the fast path).
+/// Standalone dump-autoload. Writes the same autoloader `install` would for
+/// the current vendor/ — see [`write_autoload`].
 pub fn dump(opts: DumpOptions) -> Result<DumpStats> {
-    let dry_run = opts.dry_run;
-    let output_dir_override = opts.output_dir.clone();
-    let (cfg, map, stats) = build_classmap(&opts)?;
+    let (cfg, mut map, mut stats) = build_classmap(&opts)?;
 
-    if !dry_run {
-        let output_dir =
-            output_dir_override.unwrap_or_else(|| cfg.vendor_dir.join("composer"));
-        write_outputs(&cfg.root, &cfg.vendor_dir, &output_dir, &map)?;
+    if !opts.dry_run {
+        let root_composer = cfg.root.join("composer.json");
+        let root_json: Value = serde_json::from_slice(
+            &std::fs::read(&root_composer)
+                .with_context(|| format!("reading {}", root_composer.display()))?,
+        )
+        .with_context(|| format!("parsing {}", root_composer.display()))?;
+        let lock_path = cfg.root.join("composer.lock");
+        let lock = if lock_path.is_file() {
+            Some(Lock::read(&lock_path)?)
+        } else {
+            None
+        };
+        let mode = write_autoload(
+            &cfg,
+            &mut map,
+            &AutoloadContext {
+                root_json: &root_json,
+                lock: lock.as_ref(),
+                with_dev: opts.with_dev,
+                output_dir: opts.output_dir.as_deref(),
+            },
+        )?;
+        stats.classes = map.len();
+        stats.mode = Some(mode);
     }
 
     Ok(stats)
+}
+
+/// How [`write_autoload`] wrote the autoloader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoloadMode {
+    /// Every autoload file regenerated from the resolved config.
+    Bootstrap,
+    /// Only the classmap rewritten; everything else already matched.
+    Incremental,
+}
+
+impl AutoloadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoloadMode::Bootstrap => "bootstrap",
+            AutoloadMode::Incremental => "incremental",
+        }
+    }
+}
+
+/// What [`write_autoload`] needs beyond the resolved config and classmap.
+pub struct AutoloadContext<'a> {
+    pub root_json: &'a Value,
+    /// `None` when the project has no composer.lock (dump-autoload only).
+    pub lock: Option<&'a Lock>,
+    pub with_dev: bool,
+    /// Write into this directory instead of `vendor/composer/` (and put
+    /// `autoload.php` there instead of `vendor/`). Paths inside the files
+    /// still point at the real vendor/.
+    pub output_dir: Option<&'a Path>,
+}
+
+/// Write the autoloader for `cfg` + `classmap`. Shared by `install` and
+/// `dump-autoload` so both always produce the same files.
+///
+/// 1. Native tbachert/spi replication (its pre-autoload-dump hook): writes
+///    `GeneratedServiceProviderData.php` and adds its class to `classmap`.
+/// 2. Full regeneration when the bootstrap is missing or the merged PSR-4 /
+///    PSR-0 / `files` config differs from the one it was generated from
+///    ([`autoload_fingerprint`]). That covers packages added or removed, a
+///    branch switch editing the root's `autoload`, and a path package's
+///    composer.json changing; patching only the classmap there would leave
+///    `require`s of deleted files in autoload_static.php.
+/// 3. Otherwise the fast path: rewrite autoload_classmap.php and patch the
+///    classmap block of autoload_static.php.
+pub fn write_autoload(
+    cfg: &ResolvedConfig,
+    classmap: &mut ClassMap,
+    ctx: &AutoloadContext,
+) -> Result<AutoloadMode> {
+    let real_composer_dir = cfg.vendor_dir.join("composer");
+    let composer_dir = ctx.output_dir.unwrap_or(&real_composer_dir);
+    std::fs::create_dir_all(composer_dir)
+        .with_context(|| format!("creating {}", composer_dir.display()))?;
+
+    if let Some(lock) = ctx.lock {
+        splice_spi(lock, ctx, &cfg.vendor_dir, composer_dir, classmap)?;
+    }
+
+    let bootstrap_missing = !bootstrap_complete(&cfg.vendor_dir);
+    let fingerprint = autoload_fingerprint(&cfg.root, &cfg.vendor_dir, &cfg.packages);
+    if !bootstrap_missing && fingerprint_matches(&cfg.vendor_dir, &fingerprint) {
+        write_outputs(&cfg.root, &cfg.vendor_dir, composer_dir, classmap)
+            .context("writing autoload files (incremental)")?;
+        return Ok(AutoloadMode::Incremental);
+    }
+
+    if bootstrap_missing {
+        tracing::info!("autoload bootstrap missing — generating natively");
+    } else {
+        tracing::info!("autoload config changed — regenerating autoload bootstrap");
+    }
+    // write_bootstrap creates InstalledVersions.php; on a cold vendor/ it
+    // didn't exist when the classmap was built, so register it here.
+    classmap
+        .entry(b"Composer\\InstalledVersions".to_vec())
+        .or_insert_with(|| real_composer_dir.join("InstalledVersions.php"));
+    let suffix = ctx
+        .lock
+        .and_then(|l| l.content_hash.clone())
+        .unwrap_or_else(|| crate::install::md5_hex_export(b"composr-fallback"));
+    write_bootstrap(&BootstrapInput {
+        root: &cfg.root,
+        vendor_dir: &cfg.vendor_dir,
+        packages: &cfg.packages,
+        classmap,
+        suffix: &suffix,
+        output_dir: ctx.output_dir,
+    })
+    .context("writing autoload bootstrap")?;
+    Ok(AutoloadMode::Bootstrap)
+}
+
+/// pre-autoload-dump native replication for tbachert/spi.
+fn splice_spi(
+    lock: &Lock,
+    ctx: &AutoloadContext,
+    vendor_dir: &Path,
+    composer_dir: &Path,
+    classmap: &mut ClassMap,
+) -> Result<()> {
+    if !crate::spi::is_present(lock, ctx.with_dev) || !crate::spi::is_allowed(ctx.root_json) {
+        return Ok(());
+    }
+    let unsupported = crate::spi::packages_with_autoload_files_spi(lock, ctx.with_dev);
+    if !unsupported.is_empty() {
+        tracing::warn!(
+            "skipping native SPI replication: packages use `extra.spi-config.autoload-files` \
+             (require PHP at install time): {}",
+            unsupported.join(", ")
+        );
+        return Ok(());
+    }
+    let mappings = crate::spi::collect(lock, ctx.with_dev, ctx.root_json);
+    let body = crate::spi::render(&mappings, lock, ctx.with_dev, classmap);
+    let path = crate::spi::write(composer_dir, &body)
+        .context("writing GeneratedServiceProviderData.php")?;
+    let (key, value) = crate::spi::classmap_entry(vendor_dir);
+    classmap.insert(key, value);
+    tracing::info!("wrote {} ({} services)", path.display(), mappings.services.len());
+    Ok(())
 }
 
 pub fn write_outputs(
